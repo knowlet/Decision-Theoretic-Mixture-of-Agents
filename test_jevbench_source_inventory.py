@@ -122,6 +122,99 @@ class SourceInventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown fixture dataset"):
             fixture.source_inventory({"unknown": self.root})
 
+    def test_partitioned_parquet_directory_matches_loader_discovery(self):
+        root = self.root / "boolq"
+        parts = {
+            "data/train.parquet/part-00000.parquet": b"rows-a",
+            "data/train.parquet/answer=false/part-00001.parquet": b"rows-b",
+        }
+        for relative, content in parts.items():
+            self.write(f"boolq/{relative}", content)
+        self.write("boolq/data/train.parquet/_SUCCESS", b"marker")
+        self.write("boolq/data/train.parquet/.hidden/skip.parquet", b"hidden")
+        self.write("boolq/data/validation-00000.parquet", b"validation-bytes")
+
+        ledger = fixture.source_inventory({"boolq": root})
+        files = [row["file"] for row in ledger]
+        self.assertEqual(files, [
+            "data/train.parquet/answer=false/part-00001.parquet",
+            "data/train.parquet/part-00000.parquet",
+            "data/validation-00000.parquet",
+        ])
+        hashed = {row["file"]: row for row in ledger}
+        for relative, content in parts.items():
+            self.assertEqual(hashed[relative]["bytes"], len(content))
+            self.assertEqual(hashed[relative]["sha256"], hashlib.sha256(content).hexdigest())
+            self.assertEqual(hashed[relative]["dataset"], "boolq")
+        self.assertNotIn("_SUCCESS", "".join(files))
+        self.assertNotIn(".hidden", "".join(files))
+
+        discovered = fixture.discover_sources(root, "boolq")
+        self.assertEqual(
+            [item.path.relative_to(root).as_posix() for item in discovered],
+            ["data/train.parquet", "data/validation-00000.parquet"],
+        )
+        discovered_files = sorted(
+            file.relative_to(root).as_posix()
+            for item in discovered for file in item.files
+        )
+        self.assertEqual(files, discovered_files)
+        self.assertEqual(
+            [item.path.relative_to(root).as_posix()
+             for item in fixture.discover_sources(root, "boolq", "train")],
+            ["data/train.parquet"],
+        )
+
+    def test_partition_symlink_outside_dataset_is_rejected(self):
+        outside = self.write("other/part.parquet", b"secret")
+        root = self.root / "boolq"
+        directory = root / "data" / "train.parquet"
+        directory.mkdir(parents=True)
+        (directory / "part.parquet").symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "escapes dataset root"):
+            fixture.source_inventory({"boolq": root})
+
+    def test_prepare_reads_partitioned_directory_and_records_its_parts(self):
+        paths, frames = synthetic_datasets(self.root / ".cache" / "jev18")
+        train = paths["boolq"] / "data" / "train-00000.parquet"
+        train_frame = frames.pop(train.name)
+        train.unlink()
+        part_dir = paths["boolq"] / "data" / "train.parquet"
+        part_a = part_dir / "part-00000.parquet"
+        part_b = part_dir / "answer=false" / "part-00001.parquet"
+        part_b.parent.mkdir(parents=True)
+        part_a.write_bytes(b"part-a")
+        part_b.write_bytes(b"part-b")
+        (part_dir / "_SUCCESS").write_bytes(b"ignore-me")
+        frames[part_dir.name] = train_frame
+        seen = []
+
+        def fake_read(path):
+            seen.append(Path(path).relative_to(paths["boolq"]).as_posix())
+            return frames[Path(path).name]
+
+        out = self.root / "prepared"
+        with patch.object(fixture.pd, "read_parquet", side_effect=fake_read), \
+             patch.object(fixture.time, "perf_counter", return_value=0.0), \
+             contextlib.redirect_stdout(io.StringIO()):
+            fixture.prepare(paths, out)
+        self.assertEqual(seen, ["data/train.parquet", "data/validation-00000.parquet"])
+        manifest = json.loads((out / "manifest.json").read_text())
+        boolq = [row for row in manifest["sources"] if row["dataset"] == "boolq"]
+        self.assertEqual([row["file"] for row in boolq], [
+            "data/train.parquet/answer=false/part-00001.parquet",
+            "data/train.parquet/part-00000.parquet",
+            "data/validation-00000.parquet",
+        ])
+        recorded = {row["file"]: row for row in boolq}
+        self.assertEqual(recorded["data/train.parquet/part-00000.parquet"]["bytes"], len(b"part-a"))
+        self.assertEqual(
+            recorded["data/train.parquet/part-00000.parquet"]["sha256"],
+            hashlib.sha256(b"part-a").hexdigest(),
+        )
+        self.assertNotIn("data/train.parquet/_SUCCESS", recorded)
+        self.assertEqual(manifest["audit"]["boolq"]["source_rows"]["train"], len(train_frame))
+
     def test_changed_bytes_change_the_recorded_hash_and_size(self):
         path = self.write("clinc/data_full.json", b"first")
         before = fixture.source_inventory({"clinc": path.parent})
