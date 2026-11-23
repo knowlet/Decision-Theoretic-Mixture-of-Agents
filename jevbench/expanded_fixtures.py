@@ -9,8 +9,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -21,6 +23,165 @@ from .expanded_registry import DATASETS, SIZES, json_contract
 
 ROOT = Path(__file__).resolve().parent
 REPOSITORY_ROOT = ROOT.parent
+
+# Split names are the loader's source names. Patterns are the only input list.
+_SOURCE_SPLITS: dict[str, tuple[tuple[str, str], ...]] = {
+    "boolq": (
+        ("train", "data/train*.parquet"),
+        ("validation", "data/validation*.parquet"),
+    ),
+    "ocnli": (
+        ("train.50k", "train.50k.json"),
+        ("dev", "dev.json"),
+    ),
+    "clinc": (
+        ("data_full", "data_full.json"),
+    ),
+    "tmmluplus": (
+        ("dev", "data/*_dev.csv"),
+        ("val", "data/*_val.csv"),
+        ("test", "data/*_test.csv"),
+    ),
+}
+# pandas.read_parquet uses pyarrow's default directory discovery, which skips
+# basenames starting with these prefixes (. and _metadata, _SUCCESS, and so on).
+_PARQUET_IGNORE_PREFIXES = (".", "_")
+
+
+class DiscoveredInput(NamedTuple):
+    """One path the loader reads, and the files whose bytes that read consumes."""
+
+    path: Path
+    files: tuple[Path, ...]
+
+
+def _reject_escape(dataset: str, root: Path, root_resolved: Path, candidate: Path) -> Path:
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(
+            "Fixture source escapes dataset root: "
+            f"{dataset}/{candidate.relative_to(root).as_posix()}"
+        )
+    return resolved
+
+
+def _partition_files(dataset: str, root: Path, root_resolved: Path, directory: Path) -> list[Path]:
+    """Data files ``read_parquet`` opens under a partitioned dataset directory."""
+    files = []
+    stack: set[Path] = set()
+
+    def walk(current: Path) -> None:
+        resolved_dir = current.resolve(strict=True)
+        if resolved_dir in stack:
+            return
+        stack.add(resolved_dir)
+        try:
+            for child in sorted(current.iterdir(), key=lambda item: item.name):
+                if child.name.startswith(_PARQUET_IGNORE_PREFIXES):
+                    continue
+                _reject_escape(dataset, root, root_resolved, child)
+                if child.is_dir():
+                    walk(child)
+                elif child.is_file():
+                    files.append(child)
+        finally:
+            stack.remove(resolved_dir)
+
+    walk(directory)
+    return files
+
+
+def discover_sources(root: Path, dataset: str, split: str | None = None) -> list[DiscoveredInput]:
+    """Return the inputs this fixture's loader reads for one dataset.
+
+    Inventory and the loader both use this function. A parquet glob may match
+    a partitioned dataset directory; ``pandas.read_parquet`` reads that
+    directory, including hive partition columns encoded in its relative path.
+    Those directories are not dropped. ``files`` lists the data files that
+    read opens, which is what the ledger hashes.
+    """
+    splits = _SOURCE_SPLITS.get(dataset)
+    if splits is None:
+        raise ValueError(f"Unknown fixture dataset: {dataset}")
+    patterns = [pattern for name, pattern in splits if split is None or name == split]
+    if split is not None and not patterns:
+        raise ValueError(f"Unknown fixture split: {dataset}/{split}")
+    root_resolved = root.resolve(strict=True)
+    discovered: list[DiscoveredInput] = []
+    for pattern in patterns:
+        for candidate in sorted(root.glob(pattern)):
+            resolved = _reject_escape(dataset, root, root_resolved, candidate)
+            if resolved.is_dir() and pattern.endswith(".parquet"):
+                files = tuple(_partition_files(dataset, root, root_resolved, candidate))
+            elif resolved.is_file():
+                files = (candidate,)
+            elif resolved.is_dir():
+                files = ()
+            else:
+                continue
+            discovered.append(DiscoveredInput(candidate, files))
+    return discovered
+
+
+def source_inventory(paths: dict[str, Path]) -> list[dict]:
+    """Hash only files consumed by this fixture, relative to each dataset root.
+
+    The download root may itself be named .cache. Hugging Face bookkeeping
+    and other metadata are not inputs; symlinks outside a dataset are rejected.
+    Partitioned parquet directories are hashed as the part files the loader
+    reads, not skipped.
+    """
+    sources = []
+    for dataset, path in sorted(paths.items()):
+        files = [
+            file
+            for discovered in discover_sources(path, dataset)
+            for file in discovered.files
+        ]
+        for candidate in sorted(files, key=lambda item: item.relative_to(path).as_posix()):
+            content = candidate.read_bytes()
+            sources.append({
+                "dataset": dataset,
+                "file": candidate.relative_to(path).as_posix(),
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "bytes": len(content),
+            })
+    return sources
+
+
+def snapshot_sources(paths: dict[str, Path], destination: Path) -> tuple[dict[str, Path], list[dict]]:
+    """Copy every consumed file once, hash those bytes, and return the copy.
+
+    The loader then reads only the snapshot, so the manifest describes exactly
+    the bytes that were parsed: a cache refresh after hashing cannot add or
+    swap a shard, and files the inventory skips (for example parquet
+    ``_metadata``/``_common_metadata`` sidecars, which PyArrow may consult
+    when reading a directory) are absent from what the reader can open.
+    """
+    snapshot: dict[str, Path] = {}
+    sources = []
+    for dataset, path in sorted(paths.items()):
+        root = destination / dataset
+        root.mkdir(parents=True)
+        snapshot[dataset] = root
+        files = [
+            file
+            for discovered in discover_sources(path, dataset)
+            for file in discovered.files
+        ]
+        for candidate in sorted(files, key=lambda item: item.relative_to(path).as_posix()):
+            relative = candidate.relative_to(path).as_posix()
+            content = candidate.read_bytes()
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+            sources.append({
+                "dataset": dataset,
+                "file": relative,
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "bytes": len(content),
+            })
+    return snapshot, sources
 
 
 def _choose(rows, n, excluded=(), roundrobin=False):
@@ -54,27 +215,24 @@ def _choose(rows, n, excluded=(), roundrobin=False):
 
 
 def prepare(paths: dict[str, Path], out: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="jev18-sources-") as staging:
+        snapshot, sources = snapshot_sources(paths, Path(staging))
+        _prepare_snapshot(snapshot, sources, out)
+
+
+def _prepare_snapshot(paths: dict[str, Path], sources: list[dict], out: Path) -> None:
+    """Build the fixture from a snapshot made by ``snapshot_sources``."""
     out.mkdir(parents=True, exist_ok=True)
     selected = []
     audits = {}
     allrows = {}
-    sources = []
-    for dataset, path in paths.items():
-        for candidate in sorted(path.rglob("*")):
-            if candidate.is_file() and ".cache" not in candidate.parts and candidate.suffix in (".json", ".csv", ".parquet"):
-                sources.append({
-                    "dataset": dataset,
-                    "file": str(candidate.relative_to(path)),
-                    "sha256": hashlib.sha256(candidate.read_bytes()).hexdigest(),
-                    "bytes": candidate.stat().st_size,
-                })
 
     yes_no = [{"id": "no", "text": "No"}, {"id": "yes", "text": "Yes"}]
     allrows["boolq"] = {}
     for source, role in (("train", "train"), ("validation", "test")):
         frame = pd.concat([
-            pd.read_parquet(path)
-            for path in sorted(paths["boolq"].glob(f"data/{source}*.parquet"))
+            pd.read_parquet(found.path)
+            for found in discover_sources(paths["boolq"], "boolq", source)
         ])
         allrows["boolq"][role] = [
             row("boolq", f"{source}:{i}", item.passage, item.question, yes_no,
@@ -90,7 +248,10 @@ def prepare(paths: dict[str, Path], out: Path) -> None:
         {"id": "contradiction", "text": "矛盾：前提成立时，假设必然不成立"},
     ]
     for source, role in (("train.50k", "train"), ("dev", "test")):
-        original = read_jsonl(paths["ocnli"] / f"{source}.json")
+        found = discover_sources(paths["ocnli"], "ocnli", source)
+        if len(found) != 1:
+            raise FileNotFoundError(paths["ocnli"] / f"{source}.json")
+        original = read_jsonl(found[0].path)
         usable = [item for item in original if item["label"] in ("entailment", "neutral", "contradiction")]
         excluded_n += len(original) - len(usable)
         allrows["ocnli"][role] = [
@@ -116,7 +277,8 @@ def prepare(paths: dict[str, Path], out: Path) -> None:
     allrows["tmmluplus"] = {}
     for suffix, role in (("dev", "train"), ("val", "dev"), ("test", "test")):
         rows = []
-        for path in sorted(paths["tmmluplus"].glob(f"data/*_{suffix}.csv")):
+        for found in discover_sources(paths["tmmluplus"], "tmmluplus", suffix):
+            path = found.path
             subject = path.name.removesuffix(f"_{suffix}.csv")
             frame = pd.read_csv(path, keep_default_na=False)
             for i, item in frame.iterrows():
@@ -130,7 +292,10 @@ def prepare(paths: dict[str, Path], out: Path) -> None:
                 ))
         allrows["tmmluplus"][role] = rows
 
-    clinc = json.loads((paths["clinc"] / "data_full.json").read_text())
+    found = discover_sources(paths["clinc"], "clinc", "data_full")
+    if len(found) != 1:
+        raise FileNotFoundError(paths["clinc"] / "data_full.json")
+    clinc = json.loads(found[0].path.read_text())
     allrows["clinc"] = {}
     for source, role in (("train", "train"), ("val", "dev"), ("test", "test")):
         data = clinc[source] + clinc[f"oos_{source}"]
@@ -242,3 +407,4 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=Path("fixture-expanded"))
     args = parser.parse_args()
     prepare(download(args.cache), args.out)
+
