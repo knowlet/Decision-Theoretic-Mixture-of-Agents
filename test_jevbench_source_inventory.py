@@ -217,33 +217,30 @@ class SourceInventoryTests(unittest.TestCase):
         self.assertEqual(manifest["audit"]["boolq"]["source_rows"]["train"], len(train_frame))
 
     def test_external_parquet_sidecar_is_not_read_by_the_loader(self):
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
+        # PyArrow reads a directory's _common_metadata sidecar when a part file
+        # lacks pandas metadata, so a symlinked sidecar could reshape the rows.
+        # The loader must only ever see a directory holding the hashed parts.
         paths, frames = synthetic_datasets(self.root / ".cache" / "jev18")
         train = paths["boolq"] / "data" / "train-00000.parquet"
         train_frame = frames.pop(train.name)
         train.unlink()
         part_dir = paths["boolq"] / "data" / "train.parquet"
         part_dir.mkdir()
-        # A real part file without pandas metadata, so PyArrow looks for a
-        # dataset-level _common_metadata when it reads the directory.
-        pq.write_table(pa.Table.from_pandas(train_frame, preserve_index=False)
-                       .replace_schema_metadata(None), part_dir / "part-00000.parquet")
+        (part_dir / "part-00000.parquet").write_bytes(b"part-a")
         outside = self.root / "outside" / "_common_metadata"
         outside.parent.mkdir()
-        hijack = pd.DataFrame({"passage": ["x"], "question": ["y"], "answer": [True]})
-        pq.write_metadata(pa.Table.from_pandas(hijack.set_index("question")).schema, outside)
+        outside.write_bytes(b"hijacking schema")
         (part_dir / "_common_metadata").symlink_to(outside)
-        real_read = pd.read_parquet
+        (part_dir / "_metadata").write_bytes(b"unhashed metadata")
         read_directories = []
 
         def read(path):
-            if Path(path).is_dir():
-                frame = real_read(path)
-                read_directories.append(frame)
-                return frame
-            return frames[Path(path).name]
+            path = Path(path)
+            if path.is_dir():
+                read_directories.append((path, sorted(
+                    str(item.relative_to(path)) for item in path.rglob("*"))))
+                return train_frame
+            return frames[path.name]
 
         out = self.root / "prepared"
         with patch.object(fixture.pd, "read_parquet", side_effect=read), \
@@ -251,11 +248,13 @@ class SourceInventoryTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             fixture.prepare(paths, out)
         self.assertEqual(len(read_directories), 1)
-        # The sidecar would have turned "question" into the index.
-        self.assertEqual(list(read_directories[0].columns), ["passage", "question", "answer"])
+        directory, contents = read_directories[0]
+        self.assertNotEqual(directory.resolve(), part_dir.resolve())
+        self.assertEqual(contents, ["part-00000.parquet"])
         manifest = json.loads((out / "manifest.json").read_text())
-        self.assertNotIn("data/train.parquet/_common_metadata",
-                         [row["file"] for row in manifest["sources"]])
+        files = [row["file"] for row in manifest["sources"]]
+        self.assertIn("data/train.parquet/part-00000.parquet", files)
+        self.assertNotIn("data/train.parquet/_common_metadata", files)
 
     def test_cache_refresh_after_hashing_cannot_add_unrecorded_rows(self):
         paths, frames = synthetic_datasets(self.root / ".cache" / "jev18")
