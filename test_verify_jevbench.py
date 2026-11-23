@@ -453,3 +453,28 @@ def test_reader_reports_missing_record_cohort_field(field, fixture_missing):
     check_contracts([row], gold, manifest, manifest_eval, records, problems,
                     expected={'primary': 1, 'reverse': 0, 'repeat': 0})
     assert any(f'{model}: {field} missing from record' in p for p in problems)
+
+
+@pytest.mark.parametrize("field,replacement", [
+    ("total_ms", ('"total_ms": 10.0', '"total_ms": ' + "9" * 4301)),
+    ("probabilities", ('"probabilities": [0.2, 0.8]', '"probabilities": [' + "1" * 4301 + ', 0]')),
+    ("syntax", ('"total_ms": 10.0', '"total_ms": 10.0,,')),
+])
+def test_cli_reports_undecodable_prediction_lines_without_a_traceback(cli_evidence, field, replacement):
+    incoming, fixture, evaluation, out = cli_evidence
+    path = incoming / "jev16-shard-00" / "results" / verify_jevbench.MODELS[0] / "predictions.jsonl"
+    original = path.read_text()
+    assert replacement[0] in original
+    path.write_text(original.replace(*replacement, 1))
+    completed = subprocess.run([
+        sys.executable, str(Path(verify_jevbench.__file__).resolve()),
+        "--incoming", str(incoming), "--fixture", str(fixture),
+        "--evaluation", str(evaluation), "--out", str(out),
+    ], capture_output=True, text=True, check=False)
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert "Traceback" not in completed.stderr
+    report = json.loads((out / "independent_native.json").read_text())
+    assert report["summary"] == []
+    assert any("jev16-shard-00/nanojev line 1: undecodable prediction JSON" in problem
+               for problem in report["problems"]), report["problems"]
+    assert "independent re-derivation found no contract problem" not in completed.stdout

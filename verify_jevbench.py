@@ -59,8 +59,27 @@ def percentile(values, q: float) -> float:
     return ordered[low] * (1 - fraction) + ordered[high] * fraction
 
 
-def collect_records(incoming: pathlib.Path):
+def _read_prediction_lines(path: pathlib.Path, label: str, problems):
+    """Decode one predictions file; an undecodable line is a contract problem.
+
+    json.loads raises ValueError not only for malformed JSON but also for an
+    integer longer than sys.get_int_max_str_digits() (4300 by default), which
+    would otherwise abort the reader before any numeric guard or report.
+    """
+    records = []
+    for number, line in enumerate(path.read_text().splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(line))
+        except ValueError as error:
+            problems.append(f"{label} line {number}: undecodable prediction JSON ({error})")
+    return records
+
+
+def collect_records(incoming: pathlib.Path, problems=None):
     """Return {(model, kind): [records]} read from every shard directory, in shard order."""
+    problems = [] if problems is None else problems
     found = {}
     shards = sorted(path for path in incoming.glob("jev16-shard-*"))
     if len(shards) != 12:
@@ -70,7 +89,7 @@ def collect_records(incoming: pathlib.Path):
             path = shard / "results" / model / "predictions.jsonl"
             if not path.exists():
                 raise SystemExit(f"missing predictions for {model} in {shard.name}")
-            for record in read_jsonl(path):
+            for record in _read_prediction_lines(path, f"{shard.name}/{model}", problems):
                 found.setdefault((model, record["kind"]), []).append(record)
     return found, shards
 
@@ -229,7 +248,7 @@ def run(incoming: pathlib.Path, fixture: pathlib.Path, evaluation: pathlib.Path,
         problems.append("requests.jsonl does not match the manifest digest")
     if sha256_file(evaluation / "gold.jsonl") != manifest_eval["gold_sha256"]:
         problems.append("gold.jsonl does not match its manifest digest")
-    records, shards = collect_records(incoming)
+    records, shards = collect_records(incoming, problems)
     check_fixture_cohorts(requests, problems)
     check_contracts(requests, gold, manifest, manifest_eval, records, problems)
     summary = summarise(native_rows(requests, gold, records)) if not problems else []

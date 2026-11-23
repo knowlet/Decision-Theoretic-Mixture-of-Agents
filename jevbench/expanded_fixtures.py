@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import tempfile
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -148,6 +149,41 @@ def source_inventory(paths: dict[str, Path]) -> list[dict]:
     return sources
 
 
+def snapshot_sources(paths: dict[str, Path], destination: Path) -> tuple[dict[str, Path], list[dict]]:
+    """Copy every consumed file once, hash those bytes, and return the copy.
+
+    The loader then reads only the snapshot, so the manifest describes exactly
+    the bytes that were parsed: a cache refresh after hashing cannot add or
+    swap a shard, and files the inventory skips (for example parquet
+    ``_metadata``/``_common_metadata`` sidecars, which PyArrow may consult
+    when reading a directory) are absent from what the reader can open.
+    """
+    snapshot: dict[str, Path] = {}
+    sources = []
+    for dataset, path in sorted(paths.items()):
+        root = destination / dataset
+        root.mkdir(parents=True)
+        snapshot[dataset] = root
+        files = [
+            file
+            for discovered in discover_sources(path, dataset)
+            for file in discovered.files
+        ]
+        for candidate in sorted(files, key=lambda item: item.relative_to(path).as_posix()):
+            relative = candidate.relative_to(path).as_posix()
+            content = candidate.read_bytes()
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+            sources.append({
+                "dataset": dataset,
+                "file": relative,
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "bytes": len(content),
+            })
+    return snapshot, sources
+
+
 def _choose(rows, n, excluded=(), roundrobin=False):
     excluded = set(excluded)
     seen = set()
@@ -179,11 +215,17 @@ def _choose(rows, n, excluded=(), roundrobin=False):
 
 
 def prepare(paths: dict[str, Path], out: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="jev18-sources-") as staging:
+        snapshot, sources = snapshot_sources(paths, Path(staging))
+        _prepare_snapshot(snapshot, sources, out)
+
+
+def _prepare_snapshot(paths: dict[str, Path], sources: list[dict], out: Path) -> None:
+    """Build the fixture from a snapshot made by ``snapshot_sources``."""
     out.mkdir(parents=True, exist_ok=True)
     selected = []
     audits = {}
     allrows = {}
-    sources = source_inventory(paths)
 
     yes_no = [{"id": "no", "text": "No"}, {"id": "yes", "text": "Yes"}]
     allrows["boolq"] = {}

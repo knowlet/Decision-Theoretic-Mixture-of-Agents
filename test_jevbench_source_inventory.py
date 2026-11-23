@@ -190,7 +190,8 @@ class SourceInventoryTests(unittest.TestCase):
         seen = []
 
         def fake_read(path):
-            seen.append(Path(path).relative_to(paths["boolq"]).as_posix())
+            # prepare reads a private snapshot; record the path inside it.
+            seen.append(Path(path).as_posix().split("/boolq/", 1)[1])
             return frames[Path(path).name]
 
         out = self.root / "prepared"
@@ -215,6 +216,81 @@ class SourceInventoryTests(unittest.TestCase):
         self.assertNotIn("data/train.parquet/_SUCCESS", recorded)
         self.assertEqual(manifest["audit"]["boolq"]["source_rows"]["train"], len(train_frame))
 
+    def test_external_parquet_sidecar_is_not_read_by_the_loader(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        paths, frames = synthetic_datasets(self.root / ".cache" / "jev18")
+        train = paths["boolq"] / "data" / "train-00000.parquet"
+        train_frame = frames.pop(train.name)
+        train.unlink()
+        part_dir = paths["boolq"] / "data" / "train.parquet"
+        part_dir.mkdir()
+        # A real part file without pandas metadata, so PyArrow looks for a
+        # dataset-level _common_metadata when it reads the directory.
+        pq.write_table(pa.Table.from_pandas(train_frame, preserve_index=False)
+                       .replace_schema_metadata(None), part_dir / "part-00000.parquet")
+        outside = self.root / "outside" / "_common_metadata"
+        outside.parent.mkdir()
+        hijack = pd.DataFrame({"passage": ["x"], "question": ["y"], "answer": [True]})
+        pq.write_metadata(pa.Table.from_pandas(hijack.set_index("question")).schema, outside)
+        (part_dir / "_common_metadata").symlink_to(outside)
+        real_read = pd.read_parquet
+        read_directories = []
+
+        def read(path):
+            if Path(path).is_dir():
+                frame = real_read(path)
+                read_directories.append(frame)
+                return frame
+            return frames[Path(path).name]
+
+        out = self.root / "prepared"
+        with patch.object(fixture.pd, "read_parquet", side_effect=read), \
+             patch.object(fixture.time, "perf_counter", return_value=0.0), \
+             contextlib.redirect_stdout(io.StringIO()):
+            fixture.prepare(paths, out)
+        self.assertEqual(len(read_directories), 1)
+        # The sidecar would have turned "question" into the index.
+        self.assertEqual(list(read_directories[0].columns), ["passage", "question", "answer"])
+        manifest = json.loads((out / "manifest.json").read_text())
+        self.assertNotIn("data/train.parquet/_common_metadata",
+                         [row["file"] for row in manifest["sources"]])
+
+    def test_cache_refresh_after_hashing_cannot_add_unrecorded_rows(self):
+        paths, frames = synthetic_datasets(self.root / ".cache" / "jev18")
+        late = paths["boolq"] / "data" / "train-00001.parquet"
+        frames[late.name] = pd.DataFrame([
+            {"passage": f"late passage {i}", "question": f"Late {i}?", "answer": True}
+            for i in range(50)
+        ])
+        original_train = (paths["boolq"] / "data" / "train-00000.parquet").read_bytes()
+        discover = fixture.discover_sources
+        refreshed = []
+
+        def refreshing_discover(root, dataset, split=None):
+            # A concurrent cache refresh lands once loading has begun.
+            if dataset == "boolq" and split == "train" and not refreshed:
+                late.write_bytes(b"late shard")
+                (paths["boolq"] / "data" / "train-00000.parquet").write_bytes(b"replaced")
+                refreshed.append(True)
+            return discover(root, dataset, split)
+
+        out = self.root / "prepared"
+        with patch.object(fixture, "discover_sources", side_effect=refreshing_discover), \
+             patch.object(fixture.pd, "read_parquet", side_effect=lambda path: frames[Path(path).name]), \
+             patch.object(fixture.time, "perf_counter", return_value=0.0), \
+             contextlib.redirect_stdout(io.StringIO()):
+            fixture.prepare(paths, out)
+        self.assertTrue(refreshed)
+        manifest = json.loads((out / "manifest.json").read_text())
+        boolq = {row["file"]: row for row in manifest["sources"] if row["dataset"] == "boolq"}
+        self.assertNotIn("data/train-00001.parquet", boolq)
+        self.assertEqual(boolq["data/train-00000.parquet"]["sha256"],
+                         hashlib.sha256(original_train).hexdigest())
+        # Only the hashed shard's rows were loaded.
+        self.assertEqual(manifest["audit"]["boolq"]["source_rows"]["train"], 192)
+
     def test_changed_bytes_change_the_recorded_hash_and_size(self):
         path = self.write("clinc/data_full.json", b"first")
         before = fixture.source_inventory({"clinc": path.parent})
@@ -232,7 +308,9 @@ class SourceInventoryTests(unittest.TestCase):
         with patch.object(fixture.pd, "read_parquet", side_effect=lambda path: frames[path.name]), \
              patch.object(fixture.time, "perf_counter", return_value=0.0), \
              contextlib.redirect_stdout(io.StringIO()):
-            with patch.object(fixture, "source_inventory", return_value=[]):
+            snapshot = fixture.snapshot_sources
+            with patch.object(fixture, "snapshot_sources",
+                              side_effect=lambda found, staging: (snapshot(found, staging)[0], [])):
                 fixture.prepare(paths, before)
             fixture.prepare(paths, after)
         for name in ("requests.jsonl", "gold.jsonl"):
