@@ -1,5 +1,14 @@
 """Fail closed on changed numbers, missing tests, or non-reproducible arrays."""
 from __future__ import annotations
+
+# These verification checks intentionally use assertions, including checks
+# inside NumPy/pandas. Optimized Python removes assertions and could attest
+# invalid results; reject before importing dependencies or writing output.
+if not __debug__:
+    raise RuntimeError(
+        "Verification requires assertions enabled; run without -O/-OO or PYTHONOPTIMIZE."
+    )
+
 import argparse, hashlib, json, platform, subprocess, sys, xml.etree.ElementTree as ET
 from pathlib import Path
 import numpy as np
