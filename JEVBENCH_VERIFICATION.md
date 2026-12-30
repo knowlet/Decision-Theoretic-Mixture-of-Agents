@@ -8,6 +8,13 @@ contract itself, and recomputes native accuracy and measured latency from the ra
 It covers the native heads only. The fitted-policy layer is not re-derived here and is not
 endorsed by this note.
 
+The reader also requires each shard model directory's runner-generated `SHA256.json`
+to list both `predictions.jsonl` and `provenance.json`, and verifies all listed file
+digests before reading that shard's predictions. A missing, incomplete, or mismatched
+inventory aborts the reading without writing a new summary. The check establishes
+consistency with the supplied inventory, not its authenticity. This is a reader contract;
+the historical measurements below are not a new run of the checkpoints.
+
 ## Contract checks (all passed)
 
 - `requests.jsonl` and the separate `gold.jsonl` match the digests in their manifests.

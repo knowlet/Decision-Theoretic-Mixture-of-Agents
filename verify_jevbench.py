@@ -58,6 +58,32 @@ def percentile(values, q: float) -> float:
     return ordered[low] * (1 - fraction) + ordered[high] * fraction
 
 
+def verify_shard_digests(root: pathlib.Path) -> None:
+    """Require and verify the runner's flat digest inventory before reading predictions.
+
+    These hashes check consistency with the supplied manifest, not its authenticity.
+    """
+    label = f"{root.parent.parent.name}/{root.name}"
+    manifest_path = root / "SHA256.json"
+    try:
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            raise ValueError("missing or non-regular SHA256.json")
+        checks = json.loads(manifest_path.read_text())
+        required = {"predictions.jsonl", "provenance.json"}
+        if not isinstance(checks, dict) or not required.issubset(checks):
+            raise ValueError("digest inventory must include predictions.jsonl and provenance.json")
+        for name, expected in checks.items():
+            if name in ("", ".", "..", "SHA256.json") or pathlib.Path(name).name != name:
+                raise ValueError(f"invalid digest entry {name!r}")
+            path = root / name
+            if not path.is_file() or path.is_symlink():
+                raise ValueError(f"missing or non-regular artifact {name!r}")
+            if sha256_file(path) != expected:
+                raise ValueError(f"digest mismatch for {name!r}")
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"{label}: invalid shard digest inventory: {error}") from None
+
+
 def collect_records(incoming: pathlib.Path):
     """Return {(model, kind): [records]} read from every shard directory, in shard order."""
     found = {}
@@ -69,6 +95,7 @@ def collect_records(incoming: pathlib.Path):
             path = shard / "results" / model / "predictions.jsonl"
             if not path.exists():
                 raise SystemExit(f"missing predictions for {model} in {shard.name}")
+            verify_shard_digests(path.parent)
             for record in read_jsonl(path):
                 found.setdefault((model, record["kind"]), []).append(record)
     return found, shards
